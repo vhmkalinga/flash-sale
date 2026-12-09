@@ -73,7 +73,7 @@ async function handleBatch(messages) {
 }
 
 async function consumeLoop() {
-  await queue.ensureGroup();
+  await retry('ensure group', () => queue.ensureGroup());
   while (!stopping) {
     try {
       await handleBatch(await queue.read({ count: 100, blockMs: 2000 }));
@@ -135,7 +135,12 @@ every(15_000, 'claim stale', async () => handleBatch(await control.claimStale({ 
 every(30_000, 'reconcile', () => booking.reconcileAvailability());
 every(5000, 'audit', refreshGauges);
 refreshGauges().catch(() => {});
-consumeLoop();
+consumeLoop().catch((err) => {
+  // Without a consumer group no payment is ever applied: exit so the
+  // container restarts instead of idling as "healthy".
+  log('payment consumer stopped', { err: err.message });
+  process.exit(1);
+});
 
 function shutdown() {
   stopping = true;
