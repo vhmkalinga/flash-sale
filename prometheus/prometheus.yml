@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: resilient
+    static_configs: [{ targets: ["resilient:8080"] }]
+  - job_name: naive
+    static_configs: [{ targets: ["naive:8080"] }]
+    # When the naive build is drowning, /metrics is slow too; give it time.
+    scrape_timeout: 4s
+  - job_name: worker
+    static_configs: [{ targets: ["worker:9100"] }]
