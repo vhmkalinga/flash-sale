@@ -1,0 +1,116 @@
+name: flash-sale
+
+# Local demo stack. Secrets below are throwaway demo values; never reuse them.
+x-common-env: &common-env
+  DATABASE_URL: postgres://flash:flash@postgres:5432/flash
+  REDIS_URL: redis://redis:6379
+  TOKEN_SECRET: demo-token-secret-change-me-0001
+  WEBHOOK_SECRET: demo-webhook-secret-change-me-001
+  SEAT_COUNT: "5000"
+  PORT: "8080"
+
+# Both builds get the same box, so the comparison is about design, not hardware.
+x-api: &api
+  build: .
+  restart: unless-stopped
+  cpus: 1.0
+  mem_limit: 512m
+  depends_on:
+    worker: { condition: service_healthy }
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: flash
+      POSTGRES_PASSWORD: flash
+      POSTGRES_DB: flash
+    command: ["postgres", "-c", "max_connections=100", "-c", "shared_buffers=256MB", "-c", "synchronous_commit=on"]
+    cpus: 2.0
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flash -d flash"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ports: ["127.0.0.1:5432:5432"]
+
+  redis:
+    image: redis:7.4-alpine
+    # noeviction: under memory pressure Redis must refuse writes, never silently
+    # drop a seat lock. Persistence is off because Postgres is the source of truth.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ports: ["127.0.0.1:6379:6379"]
+
+  worker:
+    build: .
+    restart: unless-stopped
+    command: ["node", "src/worker.js"]
+    environment: *common-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9100/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  resilient:
+    <<: *api
+    environment:
+      <<: *common-env
+      MODE: resilient
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    ports: ["127.0.0.1:8080:8080"]
+
+  naive:
+    <<: *api
+    environment:
+      <<: *common-env
+      MODE: naive
+    ports: ["127.0.0.1:8081:8080"]
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-remote-write-receiver # k6 pushes its own series here
+      - --storage.tsdb.retention.time=2d
+    volumes: ["./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/flash-sale.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus]
+    ports: ["127.0.0.1:3001:3000"]
+
+  # Run on demand:  docker compose run --rm k6 run -e TARGET=naive /scripts/stampede.js
+  k6:
+    image: grafana/k6:1.2.0
+    profiles: [loadtest]
+    environment:
+      K6_OUT: experimental-prometheus-rw
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: "p(95),p(99),avg"
+      WEBHOOK_SECRET: demo-webhook-secret-change-me-001
+    volumes: ["./k6:/scripts:ro", "./results:/results"]
+    ulimits:
+      nofile: { soft: 65535, hard: 65535 }
